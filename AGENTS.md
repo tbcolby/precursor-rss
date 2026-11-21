@@ -1,15 +1,12 @@
-# RSS Reader — Agent Evolution Report
-## Agents Used
-1. **ideation.md** — Feed format, sample content
-2. **architecture.md** — XML extraction, state machine
-3. **encoding.md** — HTML entity decoding, CDATA handling
-## New Patterns
-- **Tag extraction XML parser**: Simple find/substring approach for known RSS tags. Not a full XML parser but handles RSS 2.0 reliably.
-- **HTML stripping**: Character-by-character tag removal for descriptions.
-## Metrics
-| Metric | Value |
-|--------|-------|
-| Source files | 4 |
-| Estimated LOC | ~750 |
-| States | 4 |
-| Sample feeds | 3 |
+# RSS Viewer: agent notes
+
+Rebuilt 2026-11-21 on `precursor-appkit` (strategy R). Read `CLAUDE.md` for layout.
+Invariants with tests in `core/`:
+
+- No input can panic the parser (`</item><item>`, truncated tags, garbage,
+  every truncation/corruption point of a real feed).
+- Channel title never comes from `<image>` or from the first item; `<items>` is
+  not an item; unclosed items don't merge.
+- CDATA is literal; entities decode once and linearly; `a < b` survives.
+- The README says there is no network fetch, because there isn't.
+- Every screen exits on Backspace or F4.
