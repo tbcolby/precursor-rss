@@ -1,0 +1,14 @@
+{
+    "rss-viewer": {
+        "context_name": "RSS Viewer",
+        "menu_name": {
+            "appmenu.rss-viewer": {
+                "en": "RSS Viewer",
+                "en-tts": "RSS Viewer",
+                "fr": "RSS Viewer",
+                "ja": "RSS Viewer",
+                "zh": "RSS Viewer"
+            }
+        }
+    }
+}

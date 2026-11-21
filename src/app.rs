@@ -1,152 +1,158 @@
-//! State machine for RSS Reader.
+//! Rendering and persistence for RSS Viewer. Feed parsing and the screen state
+//! machine are in `rss-viewer-core` (host-tested); this file maps device state
+//! to those, saves the last typed feed, and draws.
 
-extern crate alloc;
-use alloc::string::String;
-use alloc::vec::Vec;
-use alloc::format;
+use gam::GlyphStyle;
+use precursor_appkit::keys::Key;
+use precursor_appkit::layout::rows_that_fit;
+use precursor_appkit::screen::{Screen, MARGIN};
+use precursor_appkit::store::Store;
+use rss_viewer_core::{LoadError, Mode, Model, Out, Saved, Viewport};
 
-use crate::rss::{self, Feed, Item};
+pub const DICT: &str = "rss-viewer";
+const INPUT_KEY: &str = "input";
 
-const KEY_UP: char = '\u{F700}';
-const KEY_DOWN: char = '\u{F701}';
-const KEY_LEFT: char = '\u{F702}';
-const KEY_RIGHT: char = '\u{F703}';
-const KEY_ENTER: char = '\u{000D}';
-const KEY_BACKSPACE: char = '\u{0008}';
-const KEY_MENU: char = '\u{2234}';
+/// Average glyph width assumed when turning pixels into characters per line.
+/// Deliberately wide so a line of capitals still fits.
+const GLYPH_W: isize = 8;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum AppState {
-    Samples,
-    Input,
-    FeedView,
-    ArticleView,
+#[derive(PartialEq, Eq)]
+pub enum Action {
+    Stay,
+    Leave,
 }
 
-pub struct RssApp {
-    pub state: AppState,
-    pub needs_redraw: bool,
-
-    pub sample_cursor: usize,
-    pub input: String,
-
-    pub feed: Option<Feed>,
-    pub item_cursor: usize,
-    pub scroll: usize,
-
-    pub error: Option<String>,
+pub struct App {
+    screen: Screen,
+    store: Store,
+    model: Model,
+    /// Set when saved data couldn't be used; blocks saves so it isn't overwritten.
+    read_only: bool,
+    notice: String,
 }
 
-impl RssApp {
-    pub fn new() -> Self {
-        Self {
-            state: AppState::Samples,
-            needs_redraw: true,
-            sample_cursor: 0,
-            input: String::new(),
-            feed: None,
-            item_cursor: 0,
-            scroll: 0,
-            error: None,
-        }
+impl App {
+    pub fn new(screen: Screen, store: Store) -> Self {
+        let mut app = Self { screen, store, model: Model::new(), read_only: false, notice: String::new() };
+        app.reload();
+        app
     }
 
-    fn parse_feed(&mut self, xml: &str) {
-        match rss::parse(xml) {
-            Ok(feed) => {
-                self.feed = Some(feed);
-                self.item_cursor = 0;
-                self.scroll = 0;
-                self.error = None;
-                self.state = AppState::FeedView;
+    pub fn screen(&self) -> &Screen { &self.screen }
+
+    /// (Re)load the last typed feed. Called at start and whenever the set of
+    /// open PDDB bases changes, so nothing from a just-locked basis stays on
+    /// screen (the open feed is dropped too).
+    pub fn reload(&mut self) {
+        self.model = Model::new();
+        self.read_only = false;
+        self.notice.clear();
+        match self.store.load::<Saved>(INPUT_KEY) {
+            Ok(Some(saved)) => {
+                if let Err(LoadError::NewerVersion(v)) = self.model.restore(saved) {
+                    log::warn!("saved input version {} is newer than this app", v);
+                    self.read_only = true;
+                    self.notice = "Saved data is from a newer version".into();
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::error!("couldn't load saved input: {:?}", e);
+                self.read_only = true;
+                self.notice = "Couldn't read saved data".into();
+            }
+        }
+        self.draw();
+    }
+
+    fn save(&mut self) {
+        if !self.model.dirty() || self.read_only {
+            return;
+        }
+        match self.store.save(INPUT_KEY, &self.model.saved()) {
+            Ok(()) => {
+                self.model.mark_saved();
+                self.notice.clear();
             }
             Err(e) => {
-                self.error = Some(e);
+                log::error!("save failed: {:?}", e);
+                self.notice = "Save failed".into();
             }
         }
     }
 
-    pub fn handle_key(&mut self, key: char) -> bool {
-        self.needs_redraw = true;
-        match self.state {
-            AppState::Samples => self.handle_samples(key),
-            AppState::Input => self.handle_input(key),
-            AppState::FeedView => self.handle_feed(key),
-            AppState::ArticleView => self.handle_article(key),
+    pub fn on_key(&mut self, key: Key) -> Action {
+        if self.model.on_key(key) == Out::Leave {
+            self.save();
+            return Action::Leave;
         }
+        Action::Stay
     }
 
-    fn handle_samples(&mut self, key: char) -> bool {
-        match key {
-            KEY_MENU => return false,
-            KEY_UP => {
-                if self.sample_cursor > 0 { self.sample_cursor -= 1; }
-            }
-            KEY_DOWN => {
-                if self.sample_cursor < rss::SAMPLE_FEEDS.len() - 1 { self.sample_cursor += 1; }
-            }
-            KEY_ENTER => {
-                let (_, xml) = rss::SAMPLE_FEEDS[self.sample_cursor];
-                self.parse_feed(xml);
-            }
-            KEY_RIGHT => {
-                self.state = AppState::Input;
-            }
-            _ => {}
-        }
-        true
+    pub fn on_foreground(&mut self) {
+        self.screen.refresh_size();
+        self.draw();
     }
 
-    fn handle_input(&mut self, key: char) -> bool {
-        match key {
-            KEY_MENU => { self.state = AppState::Samples; }
-            KEY_BACKSPACE => { self.input.pop(); }
-            KEY_ENTER => {
-                if !self.input.is_empty() {
-                    let xml = self.input.clone();
-                    self.parse_feed(&xml);
+    /// Save only if the input changed.
+    pub fn on_background(&mut self) { self.save(); }
+
+    pub fn draw(&mut self) {
+        let s = &self.screen;
+        s.clear();
+        let top = s.header(&self.model.title());
+        let bottom = s.footer(self.model.hint());
+
+        let small_h = s.line_height(GlyphStyle::Small);
+        let row_h = s.line_height(GlyphStyle::Regular) + 4;
+        let notice_h = if self.notice.is_empty() { 0 } else { small_h };
+        let content_bottom = bottom - notice_h;
+        let status_h = small_h;
+        let avail = content_bottom - top;
+        let cols = ((s.size().x - 2 * MARGIN) / GLYPH_W).max(8) as usize;
+        self.model.set_viewport(Viewport {
+            list_rows: rows_that_fit(avail - status_h, row_h),
+            text_rows: rows_that_fit(avail - small_h, small_h),
+            text_cols: cols,
+        });
+
+        match self.model.mode() {
+            Mode::Samples | Mode::Feed => {
+                let items = self.model.list_items();
+                s.list(top, content_bottom - status_h, &items, self.model.list_state());
+                if let Some(note) = self.model.empty_note() {
+                    s.text(top, GlyphStyle::Regular, note);
+                }
+                s.text(content_bottom - status_h, GlyphStyle::Small, &self.model.status());
+            }
+            Mode::Input => {
+                let mut y = top;
+                y += s.text(y, GlyphStyle::Small, "Paste or type RSS / Atom XML:");
+                let err_h = if self.model.error().is_some() { small_h * 3 } else { 0 };
+                let rows = rows_that_fit(content_bottom - y - err_h, small_h);
+                for line in self.model.input_view(cols, rows) {
+                    s.text(y, GlyphStyle::Small, &line);
+                    y += small_h;
+                }
+                if let Some(e) = self.model.error() {
+                    s.para(content_bottom - err_h, content_bottom, GlyphStyle::Small, &format!("Error: {e}"));
                 }
             }
-            c if c >= ' ' && c <= '~' => {
-                if self.input.len() < 4000 { self.input.push(c); }
-            }
-            _ => {}
-        }
-        true
-    }
-
-    fn handle_feed(&mut self, key: char) -> bool {
-        match key {
-            KEY_MENU | KEY_LEFT => { self.state = AppState::Samples; }
-            KEY_UP => {
-                if self.item_cursor > 0 { self.item_cursor -= 1; }
-            }
-            KEY_DOWN => {
-                if let Some(ref feed) = self.feed {
-                    if self.item_cursor < feed.items.len().saturating_sub(1) {
-                        self.item_cursor += 1;
-                    }
+            Mode::Article => {
+                let mut y = top;
+                for line in self.model.article_page() {
+                    s.text(y, GlyphStyle::Small, line);
+                    y += small_h;
                 }
+                let label = self.model.article_label();
+                let status = self.model.status();
+                let line = if label.is_empty() { status } else { format!("{label} · {status}") };
+                s.text(content_bottom - small_h, GlyphStyle::Small, &line);
             }
-            KEY_ENTER | KEY_RIGHT => {
-                self.state = AppState::ArticleView;
-            }
-            _ => {}
         }
-        true
-    }
-
-    fn handle_article(&mut self, key: char) -> bool {
-        match key {
-            KEY_MENU | KEY_LEFT | KEY_ENTER => { self.state = AppState::FeedView; }
-            KEY_UP => { if self.scroll > 0 { self.scroll -= 1; } }
-            KEY_DOWN => { self.scroll += 1; }
-            _ => {}
+        if !self.notice.is_empty() {
+            s.text(content_bottom, GlyphStyle::Small, &self.notice);
         }
-        true
-    }
-
-    pub fn current_item(&self) -> Option<&Item> {
-        self.feed.as_ref().and_then(|f| f.items.get(self.item_cursor))
+        s.flush();
     }
 }
